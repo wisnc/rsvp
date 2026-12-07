@@ -71,11 +71,16 @@
 #define SKIP_PCT      2
 #define PCT_PENDING  -2
 #define BOOT_PCT      5
+#define PAUSE_PARA    2
+#define PAUSE_CHAP    4
+#define META_FMT      2
+#define LABEL_MAXC   30
+#define LEAD_SCAN    32
 
 enum State { MENU, INFO, READING };
 
 struct Book { String title; String dir; int pct; };
-struct Word { String text; int pos; };
+struct Word { String text; int pos; uint8_t brk; };
 
 static State             gState = MENU;
 static std::vector<Book> gBooks;
@@ -102,6 +107,9 @@ static String            gInfoAuthor;
 static long              gInfoTotal = 0;
 static long              gInfoOff = 0;
 static std::vector<long> gInfoChapters;
+static int               gCurChapter = -1;
+static String            gChapName;
+static std::vector<uint32_t> gTocIdx;
 
 static M5Canvas          gCanvas(&M5Cardputer.Display);
 static bool              gCanvasOk = false;
@@ -138,7 +146,7 @@ void drawTitle();
 void openBook();
 void loadChunk();
 void loadChunkBefore(int firstPos);
-void parseWords(const char* buf, int n, int baseOffset, std::vector<Word>& out);
+void parseWords(const char* buf, int n, int baseOffset, std::vector<Word>& out, int leadNL, int leadWs);
 void drawFrame();
 void drawWord(int idx);
 void drawInlineTop();
@@ -151,7 +159,7 @@ long progTotal(const String& dir);
 void writeProg(const String& dir, long off, long total);
 void loadSettings();
 void saveSettings();
-unsigned long wordDelay(const String& w);
+unsigned long wordDelay(const Word& wd);
 void seekToWordBoundary();
 void advanceWord();
 void retreatWord();
@@ -160,6 +168,10 @@ void prevChapter();
 void jumpTo(long off);
 int  chapterAt(long pos);
 void drawText(lgfx::LGFXBase& d, const String& s, int x, int y, int scale, uint16_t col);
+void drawTextBold(lgfx::LGFXBase& d, const String& s, int x, int y, uint16_t col);
+void wsBefore(int pos, int& nl, int& start);
+void loadTocIndex(const String& dir);
+void loadChapName();
 
 template <typename T> static auto ksLeft(const T& k, int) -> decltype(k.left, bool()) { return k.left; }
 template <typename T> static bool ksLeft(const T&, long) { return false; }
@@ -398,15 +410,57 @@ void retreatWord() {
 void showCurrentWord() {
     Word& cw = gWords[gWIdx];
     gCharOff = cw.pos + cw.text.length();
+    int ch = chapterAt(cw.pos);
+    if (ch != gCurChapter) { gCurChapter = ch; loadChapName(); drawInlineTop(); }
     drawWord(gWIdx);
-    gDelay   = wordDelay(cw.text);
+    gDelay   = wordDelay(cw);
     gLastMs  = millis();
 }
 
 int chapterAt(long pos) {
-    int ch = -1;
-    for (int i = 0; i < (int)gInfoChapters.size(); i++) if (pos >= gInfoChapters[i]) ch = i;
-    return ch;
+    return (int)(std::upper_bound(gInfoChapters.begin(), gInfoChapters.end(), pos) - gInfoChapters.begin()) - 1;
+}
+
+static uint8_t breakAt(int nl, int runStart, int pos) {
+    if (!gInfoChapters.empty()) {
+        auto it = std::lower_bound(gInfoChapters.begin(), gInfoChapters.end(), (long)runStart);
+        if (it != gInfoChapters.end() && *it <= pos) return 2;
+    }
+    return nl >= 2 ? 1 : 0;
+}
+
+void loadTocIndex(const String& dir) {
+    gTocIdx.clear();
+    File f = SD.open((dir + "/.rsvp_toc").c_str(), FILE_READ);
+    if (!f) return;
+    uint8_t b[256];
+    uint32_t pos = 0;
+    bool lineStart = true;
+    int n;
+    while ((n = f.read(b, sizeof(b))) > 0) {
+        for (int i = 0; i < n; i++) {
+            if (lineStart) { gTocIdx.push_back(pos + i); lineStart = false; }
+            if (b[i] == '\n') lineStart = true;
+        }
+        pos += n;
+    }
+    f.close();
+    if (gTocIdx.size() != gInfoChapters.size()) gTocIdx.clear();
+}
+
+void loadChapName() {
+    gChapName = "";
+    if (gCurChapter < 0 || gCurChapter >= (int)gTocIdx.size()) return;
+    File f = SD.open((gBooks[gSel].dir + "/.rsvp_toc").c_str(), FILE_READ);
+    if (!f) return;
+    f.seek(gTocIdx[gCurChapter]);
+    char t[128];
+    int m = f.read((uint8_t*)t, sizeof(t));
+    f.close();
+    for (int i = 0; i < m; i++) {
+        if (t[i] == '\n' || t[i] == '\r') break;
+        gChapName += t[i];
+    }
 }
 
 static long curWordPos() {
@@ -695,6 +749,28 @@ static void metaAppend(const String& dir, const char* key, long v) {
     f.close();
 }
 
+struct TocCtx {
+    const std::vector<ZipEntry>* zdir;
+    const std::vector<int>* spineIdx;
+    std::vector<std::string>* names;
+    std::string dir;
+    int count;
+};
+
+static void tocEmit(const std::string& label, const std::string& href, void* user) {
+    TocCtx* c = (TocCtx*)user;
+    std::string full = joinPath(c->dir, href);
+    for (size_t k = 0; k < c->spineIdx->size(); k++) {
+        int zi = (*c->spineIdx)[k];
+        if (zi < 0 || (*c->zdir)[zi].name != full) continue;
+        if ((*c->names)[k].empty()) {
+            std::string l = cleanLabel(label);
+            if (!l.empty()) { (*c->names)[k] = l; c->count++; }
+        }
+        return;
+    }
+}
+
 bool extractEpub(const String& dir, const String& epubPath) {
     drawConverting("reading...");
     Serial.printf("[epub] extract start: %s\n", epubPath.c_str());
@@ -721,20 +797,35 @@ bool extractEpub(const String& dir, const String& epubPath) {
     resolveSpine(opf, opfDir, zdir, spineIdx);
     int coverIdx = -1;
     { std::string ch = coverHref(opf); if (!ch.empty()) coverIdx = zipIndex(zdir, joinPath(opfDir, ch)); }
+    bool tocNcx = false;
+    int tocIdx = -1;
+    { std::string th = tocHref(opf, tocNcx); if (!th.empty()) tocIdx = zipIndex(zdir, joinPath(opfDir, th)); }
     std::string().swap(opf);
     std::string().swap(opfPath);
 
     {
         std::vector<ZipEntry> keep;
-        keep.reserve(spineIdx.size() + 1);
+        keep.reserve(spineIdx.size() + 2);
         for (size_t k = 0; k < spineIdx.size(); k++) {
             if (spineIdx[k] < 0) continue;
             keep.push_back(zdir[spineIdx[k]]);
             spineIdx[k] = (int)keep.size() - 1;
         }
         if (coverIdx >= 0) { keep.push_back(zdir[coverIdx]); coverIdx = (int)keep.size() - 1; }
+        if (tocIdx >= 0) { keep.push_back(zdir[tocIdx]); tocIdx = (int)keep.size() - 1; }
         zdir.swap(keep);
     }
+
+    std::vector<std::string> names(spineIdx.size());
+    TocCtx tctx; tctx.zdir = &zdir; tctx.spineIdx = &spineIdx; tctx.names = &names; tctx.count = 0;
+    if (tocIdx >= 0) {
+        drawConverting("contents...");
+        tctx.dir = dirOf(zdir[tocIdx].name);
+        TocScan ts(tocNcx, tocEmit, &tctx);
+        if (!zipExtractToSink(src, zdir[tocIdx], tocFeedSink, &ts)) tctx.count = 0;
+        Serial.printf("[epub] toc %s: %d named\n", tocNcx ? "ncx" : "nav", tctx.count);
+    }
+    bool named = tctx.count > 0;
 
     int total = 0;
     for (size_t k = 0; k < spineIdx.size(); k++) if (spineIdx[k] >= 0) total++;
@@ -748,8 +839,7 @@ bool extractEpub(const String& dir, const String& epubPath) {
     OutBuf ob; ob.f = &out; ob.len = 0;
     TextOut to; to.init(obSink, &ob);
 
-    std::vector<uint64_t> chapOffs;
-    chapOffs.reserve(total);
+    std::vector<int64_t> spineOff(spineIdx.size(), -1);
     int chapN = 0;
     for (size_t k = 0; k < spineIdx.size(); k++) {
         if (spineIdx[k] < 0) continue;
@@ -757,22 +847,26 @@ bool extractEpub(const String& dir, const String& epubPath) {
         Serial.printf("[epub] chapter %d/%d %s\n", chapN + 1, total, xe.name.c_str());
         { String m = "chapter "; m += (chapN + 1); m += "/"; m += total; drawConverting(m); }
         if (chapN > 0) to.reqBlank();
-        chapOffs.push_back(to.count);
+        uint64_t at = to.count;
         StripSink ssink; ssink.out = &to;
         chapN++;
-        if (!zipExtractToSink(src, xe, stripFeedSink, &ssink)) { Serial.printf("[epub] extract fail: %s\n", xe.name.c_str()); chapOffs.pop_back(); continue; }
+        if (!zipExtractToSink(src, xe, stripFeedSink, &ssink)) { Serial.printf("[epub] extract fail: %s\n", xe.name.c_str()); continue; }
         ssink.strip.finish(to);
+        spineOff[k] = (int64_t)at;
     }
     to.flush();
-    {
-        std::vector<uint64_t> u;
-        for (size_t i = 0; i < chapOffs.size(); i++) {
-            if (chapOffs[i] >= to.count) break;
-            if (!u.empty() && u.back() == chapOffs[i]) continue;
-            u.push_back(chapOffs[i]);
-        }
-        chapOffs.swap(u);
+    std::vector<uint64_t> chapOffs;
+    std::vector<std::string> chapNames;
+    for (size_t k = 0; k < spineIdx.size(); k++) {
+        if (spineOff[k] < 0) continue;
+        if (named && names[k].empty()) continue;
+        uint64_t o = (uint64_t)spineOff[k];
+        if (o >= to.count) break;
+        if (!chapOffs.empty() && chapOffs.back() == o) { if (named) chapNames.back() = names[k]; continue; }
+        chapOffs.push_back(o);
+        if (named) chapNames.push_back(names[k]);
     }
+    std::vector<std::string>().swap(names);
     if (ob.len) out.write(ob.buf, ob.len);
     out.close();
     Serial.printf("[epub] text done: %lu chars\n",(unsigned long)to.count);
@@ -782,10 +876,21 @@ bool extractEpub(const String& dir, const String& epubPath) {
     if (coverIdx >= 0) hasCover = writeEntry(src, zdir[coverIdx], dir + "/.rsvp_cover");
     else SD.remove((dir + "/.rsvp_cover").c_str());
 
+    String tocPath = dir + "/.rsvp_toc";
+    SD.remove(tocPath.c_str());
+    if (!chapNames.empty()) {
+        File tf = SD.open(tocPath.c_str(), FILE_WRITE);
+        if (tf) {
+            for (size_t i = 0; i < chapNames.size(); i++) { tf.write((const uint8_t*)chapNames[i].data(), chapNames[i].size()); tf.write((uint8_t)'\n'); }
+            tf.close();
+        }
+    }
+
     String metaPath = dir + "/.rsvp_meta";
     SD.remove(metaPath.c_str());
     File mf = SD.open(metaPath.c_str(), FILE_WRITE);
     if (mf) {
+        mf.print("fmt="); mf.println(META_FMT);
         mf.print("epub_size="); mf.println((long)src.size());
         mf.print("title="); mf.println(title.c_str());
         mf.print("author="); mf.println(author.c_str());
@@ -822,6 +927,7 @@ bool ensureExtracted(const String& dir, const String& epubPath) {
     else {
         long ms = metaLong(dir, "epub_size=");
         if (ms < 0 || ms != epubFileSize(epubPath)) need = true;
+        else if (metaLong(dir, "fmt=") < META_FMT) need = true;
     }
     if (!need) return true;
     bool had = canvasDrop();
@@ -1043,6 +1149,11 @@ void openBook() {
     gFile = SD.open(readPath.c_str(), FILE_READ);
     if (!gFile) { gState = MENU; drawMenu(); return; }
 
+    loadMeta(dir);
+    loadTocIndex(dir);
+    gCurChapter = -1;
+    gChapName = "";
+
     gFileSize  = gFile.size();
     gCharOff   = loadProgress(gBooks[gSel].dir);
     gResumeOff = gCharOff;
@@ -1070,7 +1181,9 @@ void openBook() {
             int rn = gFile.read((uint8_t*)rbuf, recapLen);
             if (rn > 0) {
                 rbuf[rn] = '\0';
-                parseWords(rbuf, rn, alignedStart, recapWords);
+                int lnl, lws;
+                wsBefore(alignedStart, lnl, lws);
+                parseWords(rbuf, rn, alignedStart, recapWords, lnl, lws);
             }
         }
 
@@ -1114,17 +1227,71 @@ void seekToWordBoundary() {
 }
 
 
-void parseWords(const char* buf, int n, int baseOffset, std::vector<Word>& out) {
+static int pieceEnd(const char* s, int len, int i) {
+    bool dash = (s[i] == '-');
+    int j = i + 1;
+    while (j < len && ((s[j] == '-') == dash)) j++;
+    return j;
+}
+
+static bool isDashRun(const String& w) {
+    int n = w.length();
+    if (n == 0) return false;
+    for (int i = 0; i < n; i++) if (w.charAt(i) != '-') return false;
+    return true;
+}
+
+static void leadRun(const char* t, int m, int pos, int& nl, int& start) {
+    nl = 0; start = pos;
+    for (int i = m - 1; i >= 0; i--) {
+        char c = t[i];
+        if (c == '\n') nl++;
+        else if (c != ' ' && c != '\r' && c != '\t') break;
+        start = pos - m + i;
+    }
+}
+
+void wsBefore(int pos, int& nl, int& start) {
+    nl = 0; start = pos;
+    if (pos <= 0 || !gFile) return;
+    int k = pos < LEAD_SCAN ? pos : LEAD_SCAN;
+    char t[LEAD_SCAN];
+    long saved = gFile.position();
+    gFile.seek(pos - k);
+    int m = gFile.read((uint8_t*)t, k);
+    gFile.seek(saved);
+    if (m == k) leadRun(t, m, pos, nl, start);
+}
+
+void parseWords(const char* buf, int n, int baseOffset, std::vector<Word>& out, int leadNL, int leadWs) {
     int wStart = -1;
+    int runNL = leadNL, runStart = leadWs;
+    bool prevWs = true;
+    uint8_t startBrk = 0;
     for (int i = 0; i <= n; i++) {
         char c = (i < n) ? buf[i] : ' ';
         bool ws = (c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '\0');
+        if (ws) {
+            if (!prevWs) { runNL = 0; runStart = baseOffset + i; }
+            if (c == '\n') runNL++;
+            prevWs = true;
+        }
         if (!ws && wStart < 0) {
             wStart = i;
+            prevWs = false;
+            startBrk = breakAt(runNL, runStart, baseOffset + i);
         } else if (ws && wStart >= 0) {
-            String w;
-            for (int j = wStart; j < i; j++) w += buf[j];
-            out.push_back({w, baseOffset + wStart});
+            const char* t = buf + wStart;
+            int tl = i - wStart;
+            int p = 0;
+            while (p < tl) {
+                int e = pieceEnd(t, tl, p);
+                String w;
+                w.reserve(e - p);
+                for (int j = p; j < e; j++) w += t[j];
+                out.push_back({w, baseOffset + wStart + p, (uint8_t)(p == 0 ? startBrk : 0)});
+                p = e;
+            }
             wStart = -1;
         }
     }
@@ -1151,7 +1318,9 @@ void loadChunk() {
         }
     }
 
-    parseWords(buf, n, chunkStart, gWords);
+    int lnl, lws;
+    wsBefore(chunkStart, lnl, lws);
+    parseWords(buf, n, chunkStart, gWords, lnl, lws);
 }
 
 void loadChunkBefore(int firstPos) {
@@ -1171,7 +1340,9 @@ void loadChunkBefore(int firstPos) {
     if (n <= 0) return;
     buf[n] = '\0';
 
-    parseWords(buf, n, start, gWords);
+    int lnl, lws;
+    wsBefore(start, lnl, lws);
+    parseWords(buf, n, start, gWords, lnl, lws);
 }
 
 
@@ -1252,12 +1423,15 @@ void saveSettings() {
 
 static const int kDurPct[] = { 50, 50, 57, 67, 83, 100, 111, 125, 143, 167, 200 };
 
-unsigned long wordDelay(const String& w) {
-    unsigned long base = 60000UL / gWpm;
+unsigned long wordDelay(const Word& wd) {
+    const String& w = wd.text;
+    unsigned long slot = 60000UL / gWpm;
+    unsigned long base = slot;
     int len = w.length();
 
     int idx = (len > 10) ? 10 : len;
     if (idx < 1) idx = 1;
+    if (isDashRun(w)) idx = 2;
     base = (base * kDurPct[idx]) / 100;
 
     char last = w.charAt(w.length() - 1);
@@ -1266,13 +1440,16 @@ unsigned long wordDelay(const String& w) {
     else if (last == ',' || last == ';' || last == ':')
         base = (base * 125) / 100;
 
+    if (wd.brk == 2) base += slot * PAUSE_CHAP;
+    else if (wd.brk == 1) base += slot * PAUSE_PARA;
+
     return base;
 }
 
 
-void drawInlineLabel(int borderY, const String& text, uint16_t textCol) {
+void drawInlineLabel(int borderY, const String& text, uint16_t textCol, bool bold) {
     lgfx::LGFXBase& d = *(gCanvasOk ? (lgfx::LGFXBase*)&gCanvas : (lgfx::LGFXBase*)&M5Cardputer.Display);
-    int tw = text.length() * 6;
+    int tw = bold ? (int)text.length() * 7 - 1 : (int)text.length() * 6;
     int tx = (SCR_W - tw) / 2;
     int gapPad = 5;
 
@@ -1286,6 +1463,7 @@ void drawInlineLabel(int borderY, const String& text, uint16_t textCol) {
     if (rightStart < SCR_W)
         d.fillRect(rightStart, borderY, SCR_W - rightStart, BRD, COL_DIM);
 
+    if (bold) { drawTextBold(d, text, tx, borderY - 3, textCol); return; }
     d.setTextSize(1);
     d.setTextColor(textCol);
     d.setCursor(tx, borderY - 3);
@@ -1293,9 +1471,15 @@ void drawInlineLabel(int borderY, const String& text, uint16_t textCol) {
 }
 
 void drawInlineTop() {
+    if (gCurChapter >= 0 && gChapName.length() > 0) {
+        String c = gChapName;
+        if ((int)c.length() > LABEL_MAXC) c = c.substring(0, LABEL_MAXC - 3) + "...";
+        drawInlineLabel(BY, c, COL_ORP, true);
+        return;
+    }
     String t = gBooks[gSel].title;
     if (t.length() > 28) t = t.substring(0, 25) + "...";
-    drawInlineLabel(BY, t, COL_ORP);
+    drawInlineLabel(BY, t, COL_ORP, false);
 }
 
 void drawBottomBar() {
@@ -1376,12 +1560,25 @@ void drawText(lgfx::LGFXBase& d, const String& s, int x, int y, int scale, uint1
     }
 }
 
+void drawTextBold(lgfx::LGFXBase& d, const String& s, int x, int y, uint16_t col) {
+    d.setTextSize(1);
+    d.setTextColor(col);
+    for (int i = 0; i < (int)s.length(); i++) {
+        int cx = x + i * 7;
+        uint8_t c = (uint8_t)s.charAt(i);
+        const uint8_t* g = cp1251Glyph(c);
+        for (int o = 0; o < 2; o++) {
+            if (g) drawGlyph5x7(d, g, cx + o, y, 1, col);
+            else { d.setCursor(cx + o, y); d.print((char)c); }
+        }
+    }
+}
+
 void drawWord(int idx) {
     lgfx::LGFXBase& d = *(gCanvasOk ? (lgfx::LGFXBase*)&gCanvas : (lgfx::LGFXBase*)&M5Cardputer.Display);
 
     int curStart = gWords[idx].pos;
     int curEnd   = curStart + gWords[idx].text.length();
-    (void)curEnd;
 
     if (gAnchorPos < 0 || curStart < gAnchorPos) {
         int a = curStart - WIN_BACK;
@@ -1457,7 +1654,8 @@ void drawWord(int idx) {
     for (int li = (int)lines.size() - 1; li >= 0 && cli < 0; li--) {
         if (lines[li].blank) continue;
         for (int k = 0; k < (int)lines[li].idx.size(); k++) {
-            if (toks[lines[li].idx[k]].pos == curStart) { cli = li; break; }
+            const Tok& tk = toks[lines[li].idx[k]];
+            if (curStart >= tk.pos && curStart < tk.pos + tk.len) { cli = li; break; }
         }
     }
     if (cli < 0) {
@@ -1480,10 +1678,19 @@ void drawWord(int idx) {
             int x = TXT_X;
             for (int k = 0; k < (int)lines[li].idx.size(); k++) {
                 Tok& tk = toks[lines[li].idx[k]];
-                String s;
-                s.reserve(tk.len);
-                for (int j = 0; j < tk.len; j++) s += buf[tk.off + j];
-                drawText(d, s, x, y, 1, tk.pos == curStart ? COL_ORP : COL_HIST);
+                int ha = curStart - tk.pos;
+                int hb = curEnd - tk.pos;
+                if (ha < 0 || ha >= tk.len) { ha = tk.len; hb = tk.len; }
+                if (hb > tk.len) hb = tk.len;
+                const int segA[3] = { 0, ha, hb };
+                const int segB[3] = { ha, hb, tk.len };
+                for (int sgi = 0; sgi < 3; sgi++) {
+                    if (segB[sgi] <= segA[sgi]) continue;
+                    String s;
+                    s.reserve(segB[sgi] - segA[sgi]);
+                    for (int j = segA[sgi]; j < segB[sgi]; j++) s += buf[tk.off + j];
+                    drawText(d, s, x + segA[sgi] * 6, y, 1, sgi == 1 ? COL_ORP : COL_HIST);
+                }
                 x += tk.len * 6 + 6;
             }
         }
@@ -1501,21 +1708,50 @@ void drawWord(int idx) {
         if (gPeripheral) {
             int curTok = -1;
             for (int k = 0; k < (int)toks.size(); k++) {
-                if (toks[k].pos == curStart) { curTok = k; break; }
+                if (curStart >= toks[k].pos && curStart < toks[k].pos + toks[k].len) { curTok = k; break; }
             }
 
-            if (curTok > 0) {
-                int pl = toks[curTok - 1].len;
-                String pv;
-                pv.reserve(pl);
-                for (int j = 0; j < pl; j++) pv += buf[toks[curTok - 1].off + j];
-                drawText(d, pv, fx - CHAR_W - pl * CHAR_W, MAIN_Y, FONT_SCALE, COL_HIST);
+            int pvOff = -1, pvLen = 0, nxOff = -1, nxLen = 0;
+            if (curTok >= 0) {
+                const Tok& ct = toks[curTok];
+                const char* t = buf + ct.off;
+                int ca = curStart - ct.pos;
+                int cb = curEnd - ct.pos;
+                if (cb > ct.len) cb = ct.len;
+
+                if (ca > 0) {
+                    int p = 0;
+                    while (p < ca) {
+                        int e = pieceEnd(t, ct.len, p);
+                        if (e >= ca) { pvOff = ct.off + p; pvLen = ca - p; break; }
+                        p = e;
+                    }
+                } else if (curTok > 0) {
+                    const Tok& pt = toks[curTok - 1];
+                    const char* u = buf + pt.off;
+                    int p = 0, last = 0;
+                    while (p < pt.len) { last = p; p = pieceEnd(u, pt.len, p); }
+                    pvOff = pt.off + last; pvLen = pt.len - last;
+                }
+
+                if (cb < ct.len) {
+                    nxOff = ct.off + cb; nxLen = pieceEnd(t, ct.len, cb) - cb;
+                } else if (curTok + 1 < (int)toks.size()) {
+                    const Tok& nt = toks[curTok + 1];
+                    nxOff = nt.off; nxLen = pieceEnd(buf + nt.off, nt.len, 0);
+                }
             }
-            if (curTok >= 0 && curTok + 1 < (int)toks.size()) {
-                int nl2 = toks[curTok + 1].len;
+
+            if (pvOff >= 0 && pvLen > 0) {
+                String pv;
+                pv.reserve(pvLen);
+                for (int j = 0; j < pvLen; j++) pv += buf[pvOff + j];
+                drawText(d, pv, fx - CHAR_W - pvLen * CHAR_W, MAIN_Y, FONT_SCALE, COL_HIST);
+            }
+            if (nxOff >= 0 && nxLen > 0) {
                 String nx;
-                nx.reserve(nl2);
-                for (int j = 0; j < nl2; j++) nx += buf[toks[curTok + 1].off + j];
+                nx.reserve(nxLen);
+                for (int j = 0; j < nxLen; j++) nx += buf[nxOff + j];
                 drawText(d, nx, fx + fwW + CHAR_W, MAIN_Y, FONT_SCALE, COL_HIST);
             }
         }

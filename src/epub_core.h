@@ -545,3 +545,94 @@ static void resolveSpine(const std::string& opf, const std::string& opfDir, cons
     }
     EPUB_LOG("[epub] spine=%u\n", (unsigned)idrefs.size());
 }
+
+static std::string tocHref(const std::string& opf, bool& ncx) {
+    std::string tid, navHref;
+    size_t sp = opf.find("<spine");
+    if (sp != std::string::npos) tid = attrVal(opf, sp, "toc");
+    size_t p = 0;
+    while ((p = opf.find("<item", p)) != std::string::npos) {
+        if (isItemTag(opf, p)) {
+            std::string h = attrVal(opf, p, "href");
+            if (!h.empty()) {
+                bool isNcx = lowerStr(attrVal(opf, p, "media-type")).find("dtbncx") != std::string::npos;
+                if (!tid.empty() && attrVal(opf, p, "id") == tid) isNcx = true;
+                if (isNcx) { ncx = true; return h; }
+                if (navHref.empty() && (" " + lowerStr(attrVal(opf, p, "properties")) + " ").find(" nav ") != std::string::npos) navHref = h;
+            }
+        }
+        p += 5;
+    }
+    ncx = false;
+    return navHref;
+}
+
+static std::string cleanLabel(const std::string& raw) {
+    std::string o;
+    TextOut t; t.init(strSink, &o);
+    HtmlStripper h;
+    h.feed((const uint8_t*)raw.data(), raw.size(), t);
+    h.finish(t);
+    for (size_t i = 0; i < o.size(); i++) if (o[i] == '\n' || o[i] == '\r') o[i] = ' ';
+    if (o.size() > 120) o.resize(120);
+    return o;
+}
+
+typedef void (*TocEmit)(const std::string& label, const std::string& href, void* user);
+
+struct TocScan {
+    bool ncx; int st; bool cap, inMap, inNav, navDone, haveLabel;
+    std::string tag, label, href;
+    TocEmit emit; void* user;
+    TocScan(bool isNcx, TocEmit e, void* u): ncx(isNcx), st(0), cap(false), inMap(false), inNav(false), navDone(false), haveLabel(false), emit(e), user(u) {}
+
+    void handleTag() {
+        size_t i = 0; bool close = false;
+        if (i < tag.size() && tag[i] == '/') { close = true; i++; }
+        if (i < tag.size() && (tag[i] == '!' || tag[i] == '?')) return;
+        std::string name;
+        while (i < tag.size()) { char c = tag[i]; if (c==' '||c=='\t'||c=='\n'||c=='\r'||c=='/') break; name += (char)tolower((unsigned char)c); i++; }
+        size_t colon = name.rfind(':');
+        if (colon != std::string::npos) name = name.substr(colon + 1);
+        if (ncx) {
+            if (name == "navmap") { inMap = !close; return; }
+            if (!inMap) return;
+            if (name == "text") {
+                if (!close) { cap = true; label.clear(); }
+                else { cap = false; haveLabel = true; }
+            } else if (name == "content" && !close && haveLabel) {
+                std::string src = attrVal(tag, 0, "src");
+                if (!src.empty()) emit(label, src, user);
+                haveLabel = false;
+            }
+        } else {
+            if (name == "nav") {
+                if (close) { if (inNav) { inNav = false; navDone = true; } }
+                else if (!navDone) {
+                    std::string lt = lowerStr(tag);
+                    if (lt.find("type=\"toc\"") != std::string::npos || lt.find("type='toc'") != std::string::npos || lt.find("doc-toc") != std::string::npos) inNav = true;
+                }
+                return;
+            }
+            if (!inNav) return;
+            if (name == "a") {
+                if (!close) { href = attrVal(tag, 0, "href"); cap = true; label.clear(); }
+                else if (cap) { cap = false; if (!href.empty()) emit(label, href, user); }
+            } else if (name == "br" && cap) label += ' ';
+        }
+    }
+    void feed(const uint8_t* d, size_t n) {
+        for (size_t k = 0; k < n; k++) {
+            uint8_t c = d[k];
+            if (st == 1) {
+                if (c == '>') { handleTag(); st = 0; tag.clear(); }
+                else if (tag.size() < 1024) tag += (char)c;
+                continue;
+            }
+            if (c == '<') { st = 1; tag.clear(); continue; }
+            if (cap && label.size() < 512) label += (char)c;
+        }
+    }
+};
+
+static void tocFeedSink(const uint8_t* p, size_t n, void* user) { ((TocScan*)user)->feed(p, n); }
